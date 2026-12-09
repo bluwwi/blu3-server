@@ -3,11 +3,8 @@ import { existsSync } from "node:fs";
 
 dotenv.config();
 
-// `.env` holds local defaults; `.env.private` is the deployment file. When
-// both exist we keep local values (no override); when only the private file
-// exists (production hosts) it becomes the source of truth.
 if (existsSync(".env.private")) {
-  dotenv.config({ path: ".env.private", override: !existsSync(".env") });
+  dotenv.config({ path: ".env.private", override: true });
 }
 
 const requiredEnv = ["DATABASE_URL", "BETTER_AUTH_URL", "BETTER_AUTH_SECRET"] as const;
