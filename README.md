@@ -26,26 +26,26 @@ Server boots on `http://localhost:8000`. Health: `/healthz`. Readiness (DB + Red
 
 ## Connecting the frontend
 
-`blu3-client` is configured entirely via three env vars. Point them at your running `blu3-server`:
+`blu3-client` needs one env var. Point it at your running `blu3-server`:
 
 ```
-NEXT_PUBLIC_API_URL=http://localhost:8000   # REST base
-NEXT_PUBLIC_WS_URL=ws://localhost:8000      # WebSocket base (the /ws path is appended)
-NEXT_PUBLIC_APP_URL=http://localhost:3000   # public-facing client URL (CORS / OAuth redirect)
+NEXT_PUBLIC_API_URL=http://localhost:8000   # REST base, audio proxy, and /ws host
 ```
 
 The server's `FRONTEND_URL` / `CORS_ORIGINS` must include the client origin you're running, otherwise cookies and CORS will silently fail. Defaults already include `http://localhost:3000` and `https://blu3.in`.
 
 ## How auth works (read this first)
 
-Auth is handled by `better-auth` mounted at `GET|POST /api/auth/*` (Google + Discord OAuth, plus session cookies). Two token shapes are accepted by protected endpoints:
+Auth is handled by `better-auth` mounted at `GET|POST /api/auth/*` (Google + Discord OAuth, plus session cookies).
 
-1. **Cookie** — `better-auth.session_token` (set automatically by the OAuth flow). Used by browser requests with `credentials: "include"`.
-2. **Bearer** — `Authorization: Bearer <token>` where `<token>` is the `session.token` value. Used by non-browser clients (Electron, the audio proxy `<audio>` tag, WebSocket).
+- **Browser clients** authenticate with the `better-auth.session_token` cookie. Every browser fetch must send `credentials: "include"`, including the `<audio>` element (it uses `crossOrigin="use-credentials"`). No session token is written to `localStorage` or appended to media URLs.
+- **Non-browser clients** (the Electron shell) can send `Authorization: Bearer <sessionToken>`. `getSessionFromRequest` (`src/lib/auth.ts`) tries the cookie first, then does a DB lookup on the Bearer token.
 
-`getSessionFromRequest` (`src/lib/auth.ts`) tries the cookie first, then falls back to a DB lookup on the Bearer token. The Electron desktop flow uses `GET /api/auth/desktop-redirect` — after OAuth completes it reads the session cookie and redirects to `blu3://auth-callback?token=...` so the desktop app can capture the token.
+In production the cookie is issued with `SameSite=None; Secure`, so the API and client can live on different origins (for example `api.blu3.in` and `blu3.in`). Set `BETTER_AUTH_URL` to the public API origin and list every client origin in `CORS_ORIGINS`; a missing origin makes the browser drop the cookie on reload.
 
-**WebSocket auth** — the `/ws` upgrade reads `?token=` from the query string. The token is the same session token (Bearer shape). The WS handler caches the resolved user for 5 minutes per token.
+The Electron desktop flow uses `GET /api/auth/desktop-redirect` - after OAuth completes it reads the session cookie and redirects to `blu3://auth-callback?token=...` so the desktop app can capture the token.
+
+**WebSocket auth** - the browser calls `POST /api/ws-ticket` (cookie authenticated) with `{ roomCode }` and receives a single-use ticket valid for 60 seconds. Connect with `GET /ws?ticket=<ticket>&room=<ROOM_CODE>`. Tickets are bound to the user and room, consumed on the first use, and never contain the session token. The old `?token=` upgrade path is gone.
 
 ## Architecture
 
@@ -122,7 +122,7 @@ When the audio URL can't be resolved directly but a YouTube match is found, retu
 Auth required. Rate-limited (20 req/min per IP). Body: `{ "url": "string" }`. Accepts YouTube, Spotify track, Apple Music, or any searchable URL. Resolves to a YouTube videoId + metadata, pre-warming the audio cache in the background. Returns `{ videoId, name, artist, image, source: "youtube" }`.
 
 ### Audio proxy `GET /api/audio/:videoId`
-Auth required (cookie **or** `?token=<sessionToken>` query param — the query path is how the client `<audio>` element authenticates). Proxies the underlying CDN stream with `Range` support, 24h in-memory cache, and proper `Content-Range` / `Accept-Ranges` passthrough. Use this URL directly as the `src` of an `<audio>` element.
+Auth required (session cookie; browser clients send it with `crossOrigin="use-credentials"`). Proxies the underlying CDN stream with `Range` support, 24h in-memory cache, and proper `Content-Range` / `Accept-Ranges` passthrough. Use this URL directly as the `src` of an `<audio>` element.
 
 ### Rooms `* /api/rooms/*`
 All require auth.
@@ -160,7 +160,7 @@ All require auth.
 
 ## WebSocket Protocol
 
-Connect: `GET /ws?token=<sessionToken>&room=<ROOM_CODE>` (room code is uppercased server-side). On success you receive a `room:joined` snapshot.
+Connect: `POST /api/ws-ticket` then `GET /ws?ticket=<ticket>&room=<ROOM_CODE>` (room code is uppercased server-side). Tickets expire after 60 seconds and are single use. On success you receive a `room:joined` snapshot.
 
 ### Client → Server (`IncomingMessage`)
 All messages are JSON with a discriminated `type` field.
@@ -169,7 +169,7 @@ All messages are JSON with a discriminated `type` field.
 | `playback:play` | `{ videoId, id?, source?, trackName?, artistName?, image?, currentTime?, duration_ms? }` | Host-or-uncontrolled-only. Server computes anchor + broadcasts `play`. |
 | `playback:pause` | `{ currentTime? }` | |
 | `playback:seek` | `{ currentTime? }` | |
-| `playback:ended` | `{ currentTime? }` | Triggers auto-advance to next queue track |
+| `playback:ended` | `{ videoId?, startedAt? }` | Triggers auto-advance to the next queue track; ignored if the room moved on |
 | `playback:mode` | `{ shuffle?, repeatMode? }` | `repeatMode: "off" \| "all" \| "one"` |
 | `playback:sync_request` | `{}` | Server replies with `playback:sync` |
 | `clock_sync_request` | `{}` | Server replies with `clock_sync` |
@@ -224,12 +224,15 @@ Synchronized playback is anchored to server time, not client time. The client re
 | `YT_COOKIES` / `YT_COOKIES_FILE` | Optional | YouTube cookies for audio extraction in restricted environments |
 | `PORT` | No | Server port (default `8000`) |
 
+`src/lib/env.ts` loads `.env` first and then `.env.private`, which overrides it. Deployment hosts should ship only `.env.private` (or real process env vars); a development `.env` with `NODE_ENV=development` will otherwise leak into production and break secure cookies.
+
 ## Commands
 
 ```bash
 bun run dev              # tsx watch (hot reload)
 bun run build            # tsc -p tsconfig.json
 npx tsc --noEmit         # typecheck only
+bun test                 # timeline + ticket unit tests
 bun run start            # node scripts/start.mjs (auto-builds if dist/ missing)
 bun run db:generate      # drizzle-kit generate (after schema changes)
 bun run db:migrate       # tsx src/db/migrate.ts
