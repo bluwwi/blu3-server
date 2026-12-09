@@ -224,7 +224,7 @@ Synchronized playback is anchored to server time, not client time. The client re
 | `YT_COOKIES` / `YT_COOKIES_FILE` | Optional | YouTube cookies for audio extraction in restricted environments |
 | `PORT` | No | Server port (default `8000`) |
 
-`src/lib/env.ts` loads `.env` first and then `.env.private`, which overrides it. Deployment hosts should ship only `.env.private` (or real process env vars); a development `.env` with `NODE_ENV=development` will otherwise leak into production and break secure cookies.
+`src/lib/env.ts` loads `.env` first and then `.env.private`, keeping whichever value was set first (real process env wins over both). Local development therefore uses `.env`; deployment hosts should ship only `.env.private` (or real process env vars). Do not ship both with different values.
 
 ## Commands
 

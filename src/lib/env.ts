@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 dotenv.config();
 
 if (existsSync(".env.private")) {
-  dotenv.config({ path: ".env.private", override: true });
+  dotenv.config({ path: ".env.private" });
 }
 
 const requiredEnv = ["DATABASE_URL", "BETTER_AUTH_URL", "BETTER_AUTH_SECRET"] as const;
