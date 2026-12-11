@@ -365,7 +365,7 @@ app.post("/api/resolve-link", async (c) => {
           videoId,
           name: oembed.title || "",
           artist: oembed.author_name || "",
-          image: `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`,
+          image: oembed.thumbnail_url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
           source: "youtube",
         });
       }
