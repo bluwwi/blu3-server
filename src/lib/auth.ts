@@ -5,12 +5,16 @@ import { db } from "../db/index.js";
 import * as schema from "../db/schema.js";
 import { eq } from "drizzle-orm";
 
+const isProduction = process.env.NODE_ENV === "production";
+
 export const auth = betterAuth({
   baseURL: process.env.BETTER_AUTH_URL!,
   secret: process.env.BETTER_AUTH_SECRET!,
   trustedOrigins: [
     "https://blu3.in",
+    "https://www.blu3.in",
     "https://api.blu3.in",
+    "https://blu3-pink.vercel.app",
     "http://localhost:3000",
     "http://localhost:8000",
     ...(process.env.FRONTEND_URL?.split(",").map((s) => s.trim()).filter(Boolean) ?? [])
@@ -32,11 +36,14 @@ export const auth = betterAuth({
       requireLocalEmailVerified: false,
     },
   },
-  cookies: {
-    sameSite: "none",
-    secure: true,
-    httpOnly: true,
-    prefix: "none",
+  advanced: {
+    useSecureCookies: isProduction,
+    defaultCookieAttributes: {
+      httpOnly: true,
+      sameSite: isProduction ? "none" : "lax",
+      secure: isProduction,
+      path: "/",
+    },
   },
   socialProviders: {
     google: {

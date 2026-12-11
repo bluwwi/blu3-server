@@ -13,8 +13,9 @@ import roomsRoute from "./routes/rooms.js";
 import playlistsRoute from "./routes/playlists.js";
 
 import { handleWS } from "./ws/handler.js";
+import { issueWsTicket } from "./lib/tickets.js";
 import { resolveJioSaavn, resolveJioSaavnById } from "./lib/jiosaavnAudio.js";
-import { searchYouTubeResults, getYoutubeMusicAlbumArt, getYouTubeVideoInfo, searchYouTubeWithMetadata, getYouTubeAudioUrl, getYouTubeAudioUrlFull } from "./lib/ytAudio.js";
+import { searchYouTubeResults, getYoutubeMusicAlbumArt, getYouTubeVideoInfo, searchYouTubeWithMetadata, getYouTubeAudioUrl } from "./lib/ytAudio.js";
 import { checkRateLimit } from "./lib/ratelimit.js";
 
 
@@ -48,15 +49,40 @@ const app = new Hono();
 
 const corsOrigins = getCorsOrigins();
 
+const SENSITIVE_QUERY_KEYS = [
+  "token",
+  "ticket",
+  "access_token",
+  "refresh_token",
+  "id_token",
+  "secret",
+  "key",
+  "password",
+];
+
+function redactUrl(rawUrl: string): string {
+  try {
+    const url = new URL(rawUrl);
+    for (const key of SENSITIVE_QUERY_KEYS) {
+      if (url.searchParams.has(key)) url.searchParams.set(key, "***");
+    }
+    return `${url.pathname}${url.search}`;
+  } catch {
+    return rawUrl.replace(
+      /([?&](?:token|ticket|access_token|refresh_token|id_token|secret|key|password)=)[^&]*/gi,
+      "$1***",
+    );
+  }
+}
+
 app.use("*", async (c, next) => {
-  const url = c.req.url;
-  const masked = url.includes("/ws?") ? url.replace(/token=[^&]+/, "token=***") : url;
   const method = c.req.method;
+  const target = redactUrl(c.req.url);
   const start = Date.now();
   await next();
   const ms = Date.now() - start;
   const status = c.res.status;
-  console.log(`${method} ${masked} ${status} ${ms}ms`);
+  console.log(`${method} ${target} ${status} ${ms}ms`);
 });
 
 app.use("*", async (c, next) => {
@@ -68,7 +94,8 @@ app.use("*", async (c, next) => {
       c.header("Access-Control-Allow-Origin", origin);
       c.header("Access-Control-Allow-Credentials", "true");
       c.header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS, PUT");
-      c.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
+      c.header("Access-Control-Allow-Headers", "Content-Type, Authorization, Range");
+      c.header("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges");
     }
     c.header("Vary", "Origin");
     return c.body(null, 204);
@@ -141,20 +168,60 @@ app.on(["GET", "POST"], "/api/auth/*", async (c) => {
 app.route("/api/rooms", roomsRoute);
 app.route("/api/playlists", playlistsRoute);
 
+// POST /api/ws-ticket — exchange the session cookie for a short-lived,
+// single-use ticket. Browsers cannot set an Authorization header on a
+// WebSocket handshake, and we never put long-lived session tokens in URLs.
+app.post("/api/ws-ticket", async (c) => {
+  const session = await getSessionFromRequest(c.req.raw.headers);
+  if (!session?.user) return c.json({ error: "Unauthorized" }, 401);
+
+  let body: { roomCode?: string } = {};
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "Invalid JSON body" }, 400);
+  }
+
+  const roomCode = String(body.roomCode ?? "").trim().toUpperCase();
+  if (!/^[A-Z0-9]{4,8}$/.test(roomCode)) {
+    return c.json({ error: "Invalid room code" }, 400);
+  }
+
+  const [room] = await db
+    .select({ id: schema.rooms.id })
+    .from(schema.rooms)
+    .where(eq(schema.rooms.code, roomCode))
+    .limit(1);
+
+  if (!room) return c.json({ error: "Room not found" }, 404);
+
+  const issued = issueWsTicket(session.user.id, roomCode);
+  return c.json(issued);
+});
+
 app.get(
   "/ws",
   upgradeWebSocket((c) => {
     let handlers: Awaited<ReturnType<typeof handleWS>> = null;
     return {
       async onOpen(_, ws) {
-        const url = new URL(c.req.url);
-        handlers = await handleWS(ws, url);
+        try {
+          const url = new URL(c.req.url);
+          handlers = await handleWS(ws, url);
+        } catch (err) {
+          console.error("[WS] open error:", err);
+          try { ws.close(1011, "Internal error"); } catch {}
+        }
       },
       onMessage(event) {
-        handlers?.onMessage(event);
+        void Promise.resolve(handlers?.onMessage(event)).catch((err) => {
+          console.error("[WS] unhandled message error:", err);
+        });
       },
       onClose() {
-        handlers?.onClose();
+        void Promise.resolve(handlers?.onClose()).catch((err) => {
+          console.error("[WS] close error:", err);
+        });
       },
       onError(err) {
         console.error("WS error:", err);
@@ -249,46 +316,6 @@ app.post("/api/resolve", async (c) => {
   return c.json({ source: "youtube", videoId: body.videoId, ...(albumArt ? { image: albumArt } : {}) });
 });
 
-app.post("/api/resolve-download", async (c) => {
-  const payload = await verifyAuth(c);
-  if (!payload) return c.json({ error: "Unauthorized" }, 401);
-
-  let body: { videoId?: string; name?: string; artists?: string; duration?: number; source?: string };
-  try {
-    body = await c.req.json();
-  } catch {
-    return c.json({ error: "Invalid JSON body" }, 400);
-  }
-
-  if (!body.videoId?.trim()) return c.json({ error: "Missing videoId" }, 400);
-
-  const isNumericId = /^\d+$/.test(body.videoId);
-
-  if (isNumericId) {
-    const jioResult = await resolveJioSaavnById(body.videoId, body.name);
-    if (jioResult?.url) {
-      audioCache.set(body.videoId, { cdnUrl: jioResult.url, fetchedAt: Date.now() });
-      return c.json({ source: "jiosaavn", videoId: body.videoId, audioUrl: `/api/audio/${body.videoId}` });
-    }
-  }
-
-  if (body.name?.trim()) {
-    const jioResult = await resolveJioSaavn(body.videoId, body.name, body.artists, body.duration);
-    if (jioResult?.url) {
-      audioCache.set(body.videoId, { cdnUrl: jioResult.url, fetchedAt: Date.now() });
-      return c.json({ source: "jiosaavn", videoId: body.videoId, audioUrl: `/api/audio/${body.videoId}` });
-    }
-  }
-
-  const ytAudioUrl = await getYouTubeAudioUrlFull(body.videoId);
-  if (ytAudioUrl) {
-    audioCache.set(body.videoId, { cdnUrl: ytAudioUrl, fetchedAt: Date.now() });
-    return c.json({ source: "youtube", videoId: body.videoId, audioUrl: `/api/audio/${body.videoId}` });
-  }
-
-  return c.json({ error: "Download not available for this track" }, 404);
-});
-
 function extractYouTubeId(url: string): string | null {
   const patterns = [
     /(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/|youtube\.com\/shorts\/)([a-zA-Z0-9_-]{11})/,
@@ -338,7 +365,7 @@ app.post("/api/resolve-link", async (c) => {
           videoId,
           name: oembed.title || "",
           artist: oembed.author_name || "",
-          image: `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`,
+          image: oembed.thumbnail_url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
           source: "youtube",
         });
       }
@@ -435,26 +462,8 @@ async function resolveAudioUrl(videoId: string): Promise<string | null> {
 }
 
 app.get("/api/audio/:videoId", async (c) => {
-  let session = await getSessionFromRequest(c.req.raw.headers);
-  if (!session) {
-    const token = c.req.query("token");
-    if (token) {
-      const [s] = await db
-        .select()
-        .from(schema.sessions)
-        .where(eq(schema.sessions.token, token))
-        .limit(1);
-      if (s && s.expiresAt > new Date()) {
-        const [user] = await db
-          .select()
-          .from(schema.users)
-          .where(eq(schema.users.id, s.userId))
-          .limit(1);
-        if (user) session = { user, session: s };
-      }
-    }
-  }
-  if (!session) return c.json({ error: "Unauthorized" }, 401);
+  const session = await getSessionFromRequest(c.req.raw.headers);
+  if (!session?.user) return c.json({ error: "Unauthorized" }, 401);
 
   const videoId = c.req.param("videoId");
   if (!videoId?.trim()) return c.json({ error: "Missing videoId" }, 400);
@@ -512,7 +521,15 @@ const port = Number(process.env.PORT ?? 8000);
 
 const wss = new WebSocketServer({ noServer: true });
 
-serve(
+process.on("unhandledRejection", (reason) => {
+  console.error("[process] unhandled rejection:", reason);
+});
+
+process.on("uncaughtException", (err) => {
+  console.error("[process] uncaught exception:", err);
+});
+
+const server = serve(
   {
     fetch: app.fetch,
     port,
@@ -524,3 +541,15 @@ serve(
     console.log(`Ready:  http://localhost:${info.port}/readyz`);
   },
 );
+
+function shutdown(signal: string) {
+  console.log(`[process] ${signal} received, shutting down`);
+  for (const client of wss.clients) {
+    try { client.close(1001, "Server shutting down"); } catch {}
+  }
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 5000).unref?.();
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
