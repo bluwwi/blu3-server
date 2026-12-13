@@ -3,7 +3,6 @@ import "./lib/env.js";
 import { serve, upgradeWebSocket } from "@hono/node-server";
 import { Hono } from "hono";
 import { logger } from "hono/logger";
-import { getCookie } from "hono/cookie";
 import { WebSocketServer } from "ws";
 import { auth, getSessionFromRequest } from "./lib/auth.js";
 import { db } from "./db/index.js";
@@ -15,17 +14,26 @@ import playlistsRoute from "./routes/playlists.js";
 import { handleWS } from "./ws/handler.js";
 import { issueWsTicket } from "./lib/tickets.js";
 import { resolveJioSaavn, resolveJioSaavnById } from "./lib/jiosaavnAudio.js";
-import { searchYouTubeResults, getYoutubeMusicAlbumArt, getYouTubeVideoInfo, searchYouTubeWithMetadata, getYouTubeAudioUrl } from "./lib/ytAudio.js";
+import { searchYouTubeResults, getYoutubeMusicAlbumArt, getYouTubeVideoInfo, searchYouTubeWithMetadata, getYouTubeAudioUrl, getSearchSuggestions } from "./lib/ytAudio.js";
+import { normalizeSuggestions } from "./lib/suggestions.js";
 import { checkRateLimit } from "./lib/ratelimit.js";
 
 
 const audioCache = new Map<string, { cdnUrl: string; fetchedAt: number }>();
 const CACHE_TTL = 24 * 60 * 60 * 1000;
 
+const suggestCache = new Map<string, { suggestions: string[]; fetchedAt: number }>();
+const SUGGEST_CACHE_TTL = 30 * 1000;
+
 setInterval(() => {
   const cutoff = Date.now() - CACHE_TTL;
   for (const [key, entry] of audioCache) {
     if (entry.fetchedAt < cutoff) audioCache.delete(key);
+  }
+
+  const suggestCutoff = Date.now() - SUGGEST_CACHE_TTL;
+  for (const [key, entry] of suggestCache) {
+    if (entry.fetchedAt < suggestCutoff) suggestCache.delete(key);
   }
 }, 5 * 60 * 1000);
 
@@ -137,24 +145,6 @@ app.get("/readyz", async (c) => {
   return c.json({ status: "ok" });
 });
 
-// ─── Desktop OAuth Redirect ─────────────────────────────────────────────────
-// After Google/Discord auth completes, better-auth sets a session cookie and
-// redirects here. We read the session token from the cookie and redirect to
-// the blu3:// custom protocol so the Electron app can pick up the session.
-app.get("/api/auth/desktop-redirect", async (c) => {
-  const sessionToken =
-    getCookie(c, "better-auth.session_token") ||
-    getCookie(c, "__Secure-better-auth.session_token") ||
-    "";
-
-  if (sessionToken) {
-    return c.redirect(`blu3://auth-callback?token=${encodeURIComponent(sessionToken)}`);
-  }
-
-  const frontendUrl = (process.env.FRONTEND_URL?.split(",")[0]?.trim()) || "https://blu3.in";
-  return c.redirect(`${frontendUrl}/?error=auth_failed`);
-});
-
 app.on(["GET", "POST"], "/api/auth/*", async (c) => {
   const res = await auth.handler(c.req.raw);
   const origin = c.req.header("origin");
@@ -229,6 +219,35 @@ app.get(
     };
   }),
 );
+
+// GET /api/suggest ── Search autocomplete suggestions
+app.get("/api/suggest", async (c) => {
+  const q = c.req.query("q")?.trim();
+  if (!q) return c.json({ suggestions: [] });
+
+  const ip = c.req.header("x-forwarded-for") ?? c.req.header("cf-connecting-ip") ?? "unknown";
+  const rl = await checkRateLimit(`suggest:${ip}`, 120);
+  if (!rl.success) {
+    return c.json({ error: "rate_limited", retryAfter: rl.reset }, 429);
+  }
+
+  const cacheKey = q.toLowerCase();
+  const cached = suggestCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < SUGGEST_CACHE_TTL) {
+    return c.json({ suggestions: cached.suggestions });
+  }
+
+  const suggestions = normalizeSuggestions(await getSearchSuggestions(q));
+  if (suggestions.length > 0) {
+    suggestCache.set(cacheKey, { suggestions, fetchedAt: Date.now() });
+    if (suggestCache.size > 500) {
+      const oldest = suggestCache.keys().next().value;
+      if (oldest) suggestCache.delete(oldest);
+    }
+  }
+
+  return c.json({ suggestions });
+});
 
 app.get("/api/search", async (c) => {
   const q = c.req.query("q");

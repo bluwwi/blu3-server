@@ -80,6 +80,16 @@ export async function searchYouTubeResults(query: string): Promise<YouTubeMusicS
   }
 }
 
+export async function getSearchSuggestions(query: string): Promise<string[]> {
+  try {
+    const yt = await getYTMusic();
+    return await yt.getSearchSuggestions(query);
+  } catch (err) {
+    console.error(`[ytAudio] getSearchSuggestions("${query}") failed:`, err);
+    return [];
+  }
+}
+
 export async function getYoutubeMusicAlbumArt(name: string, artist?: string): Promise<string | null> {
   try {
     const yt = await getYTMusic();
